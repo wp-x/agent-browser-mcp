@@ -285,10 +285,10 @@ hermes mcp test agent_browser
 
 ## Upstream sync
 
-本版本从 GenericAgent 浏览器栈选择性同步了以下改进：
-- TMWebDriver HTTP Origin 防护、安全日志、幂等断连、明确的远程桥接超时/错误
-- 扩展通过 WebSocket 直接路由 JSON 命令，支持 `tabs.create`，并在页面角标实时展示连接状态
-- 简化 HTML 时，固定/绝对定位子节点不再错误扩大父节点的流式几何范围
+本版本从 GenericAgent 浏览器栈选择性同步并增强了以下改进：
+- TMWebDriver HTTP Origin 防护、安全日志统一输出至 `stderr`（避免污染 MCP `stdio` 协议流）、`threading.Event` 低延迟唤醒、幂等断连、明确的远程桥接握手/超时/错误
+- 同步上游 `session_id` / `tab_id` 字符串归一化与数字 `tab_id` 直连、`execute_js` 非字符串脚本参数自动序列化、`save_to_file` 大返回值落盘与 `scan_page(tabs_only=True)`
+- 扩展通过 WebSocket 直接路由 JSON 命令，支持 `tabs.create`（含 `pendingUrl` 即时会话同步）、稳定 `tmwdClientId` 重连代数保护，以及可拖拽/可隐藏的 Shadow DOM 状态胶囊角标
 
 为保持独立 MCP 的最小权限与兼容性，本项目**有意未同步** GenericAgent 的 `contentSettings` 广泛权限，也不会修改 `navigator.webdriver`。扩展不再生成或依赖运行时 `config.js`；安装包内容保持只读。
 

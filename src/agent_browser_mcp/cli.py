@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
 import sys
+import threading
 from pathlib import Path
 
 from .server import get_driver, chrome_extension_dir, mcp
@@ -34,20 +36,37 @@ def _port_open(host: str, port: int) -> bool:
         sock.close()
 
 
+def cmd_bridge() -> int:
+    os.environ.pop("AGENT_BROWSER_TMWD_REMOTE_ONLY", None)
+    driver = get_driver()
+    info = driver.get_bridge_info()
+    if driver.is_remote:
+        print(json.dumps({"status": "already_running", "bridge": info}, ensure_ascii=False))
+        return 0
+    print(json.dumps({"status": "running", "bridge": info}, ensure_ascii=False), flush=True)
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
 def cmd_doctor() -> int:
+    os.environ.setdefault("AGENT_BROWSER_TMWD_REMOTE_ONLY", "1")
     driver = get_driver()
     ws_port = getattr(driver, "port", 18765)
     http_port = ws_port + 1
     sessions = []
     err = None
     try:
-        sessions = driver.get_all_sessions()
+        sessions = driver.get_all_sessions(timeout=2)
     except Exception as e:
         err = str(e)
     payload = {
         "extension_path": str(chrome_extension_dir()),
         "config_js": None,
         "remote_mode": getattr(driver, "is_remote", False),
+        "bridge": driver.get_bridge_info(),
         "tmwebdriver_host": getattr(driver, "host", "127.0.0.1"),
         "tmwebdriver_ws_port": ws_port,
         "tmwebdriver_http_port": http_port,
@@ -73,6 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("extension-path", help="Print the unpacked Chrome extension path")
+    sub.add_parser("bridge", help="Run the shared TMWebDriver bridge as a standalone service")
     sub.add_parser("doctor", help="Run local diagnostics and print JSON status")
     sub.add_parser("print-hermes-config", help="Print a ready-to-paste Hermes MCP config snippet")
     return parser
@@ -84,6 +104,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "extension-path":
         return cmd_extension_path()
+    if args.command == "bridge":
+        return cmd_bridge()
     if args.command == "doctor":
         return cmd_doctor()
     if args.command == "print-hermes-config":

@@ -1,7 +1,7 @@
 // background.js - Cookie + CDP Bridge
 chrome.runtime.onInstalled.addListener(() => {
   console.log('CDP Bridge installed');
-  // Clean up the CSP-stripping rule left by older extension versions.
+  // Clean up legacy CSP-stripping rule left by older extension versions.
   if (chrome.declarativeNetRequest) {
     chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [9999] }).catch(() => {});
   }
@@ -17,6 +17,8 @@ function validateNavigationUrl(value) {
   return url.href;
 }
 
+const getTabUrl = t => (t && (t.url || t.pendingUrl)) || '';
+
 async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'status') return { ok: true, data: status };
   if (msg.cmd === 'cookies') return await handleCookies(msg, sender);
@@ -25,29 +27,31 @@ async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'tabs') {
     try {
       if (msg.method === 'create') {
+        const validatedUrl = validateNavigationUrl(msg.url);
         const tab = await chrome.tabs.create({
-          url: validateNavigationUrl(msg.url),
+          url: validatedUrl,
           active: msg.active !== undefined ? msg.active : false,
           index: msg.index,
           windowId: msg.windowId,
           openerTabId: msg.openerTabId
         });
-        return { ok: true, data: { id: tab.id, url: tab.url, title: tab.title } };
+        await sendTabsUpdate();
+        return { ok: true, data: { id: tab.id, url: getTabUrl(tab) || validatedUrl, title: tab.title } };
       }
       if (msg.method === 'switch') {
         const tab = await chrome.tabs.update(msg.tabId, { active: true });
         await chrome.windows.update(tab.windowId, { focused: true });
         return { ok: true };
       } else {
-        const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
-        const data = tabs.map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId }));
+        const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(getTabUrl(t)));
+        const data = tabs.map(t => ({ id: t.id, url: getTabUrl(t), title: t.title, active: t.active, windowId: t.windowId }));
         return { ok: true, data };
       }
     } catch (e) { return { ok: false, error: e.message }; }
   }
   if (msg.cmd === 'management') {
     try {
-      if (msg.method !== 'list') return { ok: false, error: 'Unsupported management method' };
+      if (msg.method !== 'list') return { ok: false, error: 'Unsupported management method: ' + msg.method };
       const all = await chrome.management.getAll();
       return { ok: true, data: all.map(e => ({ id: e.id, name: e.name, enabled: e.enabled, type: e.type, version: e.version })) };
     } catch (e) { return { ok: false, error: e.message }; }
@@ -188,67 +192,93 @@ function buildCdpScript(code) {
 
 // --- WebSocket Client for TMWebDriver ---
 let ws = null;
-let status = 'connected';
+let status = 'connecting';
+let connectStartedAt = 0;
+let failedAttempts = 0;
+let clientIdPromise = null;
 const WS_URL = 'ws://127.0.0.1:18765';
-function setStatus(next) {
-  if (next === status) return;
-  status = next;
-  chrome.tabs.query({}).then(tabs => tabs.forEach(tab =>
-    chrome.tabs.sendMessage(tab.id, { type: 'tmwd_status', data: next }).catch(() => {})
-  ));
+const CONNECT_TIMEOUT_MS = 10_000;
+const DISCONNECTED_AFTER_ATTEMPTS = 3;
+function setStatus(s){if(s===status)return;status=s;chrome.tabs.query({}).then(T=>T.forEach(t=>chrome.tabs.sendMessage(t.id,{type:'tmwd_status',data:s}).catch(()=>{})));}
+
+async function getClientId() {
+  if (!clientIdPromise) {
+    clientIdPromise = (async () => {
+      const stored = await chrome.storage.local.get('tmwdClientId');
+      if (typeof stored.tmwdClientId === 'string' && stored.tmwdClientId.length >= 8) {
+        return stored.tmwdClientId;
+      }
+      const id = 'chrome-' + crypto.randomUUID().replace(/-/g, '');
+      await chrome.storage.local.set({ tmwdClientId: id });
+      return id;
+    })();
+  }
+  return clientIdPromise;
+}
+
+function sendOnSocket(socket, payload) {
+  if (socket !== ws || socket.readyState !== WebSocket.OPEN) return false;
+  try {
+    socket.send(typeof payload === 'string' ? payload : JSON.stringify(payload));
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 function scheduleProbe() {
-  // Use chrome.alarms to survive MV3 service worker suspension
+  // Use chrome.alarms so MV3 can wake the service worker after a disconnect.
   chrome.alarms.create('tmwd-ws-probe', { delayInMinutes: 0.083 }); // ~5s
 }
 
 function scheduleKeepalive() {
-  // Keep SW alive while WS is connected (~25s, under 30s SW timeout)
   chrome.alarms.create('tmwd-ws-keepalive', { delayInMinutes: 0.4 }); // ~24s
 }
 
-async function isServerAlive() {
-  try {
-    const ctrl = new AbortController();
-    setTimeout(() => ctrl.abort(), 2000);
-    await fetch('http://127.0.0.1:18765', { signal: ctrl.signal });
-    return true; // Got HTTP response → port is listening
-  } catch (e) {
-    return false; // Network error (connection refused) or timeout → server not alive
+function resetSocket() {
+  const socket = ws;
+  ws = null;
+  connectStartedAt = 0;
+  chrome.alarms.clear('tmwd-ws-keepalive').catch(() => {});
+  if (socket && socket.readyState <= WebSocket.OPEN) {
+    try { socket.close(); } catch (_) {}
   }
 }
 
-chrome.alarms.onAlarm.addListener(async (alarm) => {
+const cspTabs = new Set();
+
+chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'tmwd-ws-keepalive') {
-    // Keepalive: ping to keep SW alive + detect dead connections
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try { ws.send('{"type":"ping"}'); } catch (_) {}
+    if (ws && ws.readyState === WebSocket.OPEN && sendOnSocket(ws, '{"type":"ping"}')) {
       scheduleKeepalive();
     } else {
-      // Connection lost, switch to probe mode
-      ws = null;
+      failedAttempts += 1;
+      resetSocket();
+      setStatus(failedAttempts >= DISCONNECTED_AFTER_ATTEMPTS ? 'disconnected' : 'connecting');
       scheduleProbe();
     }
   }
   if (alarm.name === 'tmwd-ws-probe') {
-    if (ws && ws.readyState <= 1) return; // Already connected/connecting
-    if (await isServerAlive()) {
-      console.log('[TMWD-WS] Server detected, connecting...');
-      connectWS();
-    } else {
-      setStatus('disconnected');
-      scheduleProbe(); // Server not up, keep probing
+    if (ws && ws.readyState === WebSocket.OPEN) return;
+    if (
+      ws &&
+      ws.readyState === WebSocket.CONNECTING &&
+      Date.now() - connectStartedAt < CONNECT_TIMEOUT_MS
+    ) {
+      scheduleProbe();
+      return;
     }
+    resetSocket();
+    connectWS();
   }
 });
 
-async function handleWsExec(data) {
+async function handleWsExec(data, socket) {
   const tabId = data.tabId;
   console.log('[TMWD-WS] Exec request', data.id, 'on tab', tabId);
-  ws.send(JSON.stringify({ type: 'ack', id: data.id }));
+  if (!sendOnSocket(socket, { type: 'ack', id: data.id })) return;
   if (!tabId) {
-    ws.send(JSON.stringify({ type: 'error', id: data.id, error: 'No tabId provided' }));
+    sendOnSocket(socket, { type: 'error', id: data.id, error: 'No tabId provided' });
     return;
   }
   // Use onCreated listener to reliably capture new tabs (avoids race condition with query-diff)
@@ -257,24 +287,36 @@ async function handleWsExec(data) {
   chrome.tabs.onCreated.addListener(onCreated);
   try {
     let res;
-    try {
-      const result = await chrome.scripting.executeScript({
-        target: { tabId },
-        world: 'MAIN',
-        func: async (s) => await eval(s),
-        args: [buildPageScript(data.code)]
-      });
-      res = result[0]?.result;
-      if (res === null || res === undefined) {
-        console.log('[TMWD-WS] executeScript returned null/undefined, treating as CSP issue');
-        res = { ok: false, error: { name: 'Error', message: 'executeScript returned null (possible CSP or context issue)', stack: '' }, csp: true };
+    let tryCdp = false;
+    let explicitCsp = false;
+    if (cspTabs.has(tabId)) {
+      tryCdp = true;
+    } else {
+      try {
+        const result = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: 'MAIN',
+          func: async (s) => await eval(s),
+          args: [buildPageScript(data.code)]
+        });
+        res = result[0]?.result;
+        if (res === null || res === undefined) {
+          console.log('[TMWD-WS] executeScript returned null/undefined, trying CDP fallback');
+          res = { ok: false, error: { name: 'Error', message: 'executeScript returned null (possible CSP or context issue)', stack: '' }, csp: true };
+          tryCdp = true;
+        } else if (!res.ok && res.csp) {
+          tryCdp = true;
+          explicitCsp = true;
+        }
+      } catch (e) {
+        console.log('[TMWD-WS] scripting.executeScript failed:', e.message);
+        res = { ok: false, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' }, csp: true };
+        tryCdp = true;
       }
-    } catch (e) {
-      console.log('[TMWD-WS] scripting.executeScript failed:', e.message);
-      res = { ok: false, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' }, csp: true };
+      if (explicitCsp) cspTabs.add(tabId);
     }
     // CDP fallback for CSP-restricted pages
-    if (res && !res.ok && res.csp) {
+    if (tryCdp) {
       console.log('[TMWD-WS] CDP fallback for tab', tabId);
       const wrappedCode = buildCdpScript(data.code);
       try {
@@ -294,52 +336,70 @@ async function handleWsExec(data) {
         res = { ok: false, error: { name: 'Error', message: 'CDP fallback failed: ' + cdpErr.message, stack: '' } };
       }
     }
-    // Grace period for async tab creation (e.g. link click with target=_blank)
-    if (newTabIds.size === 0) await new Promise(r => setTimeout(r, 200));
+    // Short grace period only when script could trigger async popup/tab creation
+    if (newTabIds.size === 0 && /\b(click|open|submit|dispatchEvent)\b/.test(data.code)) {
+      await new Promise(r => setTimeout(r, 25));
+    }
     chrome.tabs.onCreated.removeListener(onCreated);
     // Get full info for captured new tabs
     const newTabs = [];
     for (const id of newTabIds) {
-      try { const t = await chrome.tabs.get(id); newTabs.push({id: t.id, url: t.url, title: t.title}); } catch (_) {}
+      try { const t = await chrome.tabs.get(id); newTabs.push({id: t.id, url: getTabUrl(t), title: t.title}); } catch (_) {}
     }
     if (res?.ok) {
-      ws.send(JSON.stringify({ type: 'result', id: data.id, result: res.data, newTabs }));
+      sendOnSocket(socket, { type: 'result', id: data.id, result: res.data, newTabs });
     } else {
       console.log(res);
-      ws.send(JSON.stringify({ type: 'error', id: data.id, error: res?.error || 'Unknown error', newTabs }));
+      sendOnSocket(socket, { type: 'error', id: data.id, error: res?.error || 'Unknown error', newTabs });
     }
   } catch (e) {
-    ws.send(JSON.stringify({ type: 'error', id: data.id, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } }));
+    sendOnSocket(socket, { type: 'error', id: data.id, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } });
   } finally {
     chrome.tabs.onCreated.removeListener(onCreated);
   }
 }
 
 function connectWS() {
-  if (ws && ws.readyState <= 1) return; // CONNECTING or OPEN
-  ws = null;
+  if (ws && ws.readyState === WebSocket.OPEN) return;
+  if (
+    ws &&
+    ws.readyState === WebSocket.CONNECTING &&
+    Date.now() - connectStartedAt < CONNECT_TIMEOUT_MS
+  ) return;
+  resetSocket();
   console.log('[TMWD-WS] Connecting to', WS_URL);
+  let socket;
   try {
-    ws = new WebSocket(WS_URL);
+    socket = new WebSocket(WS_URL);
+    ws = socket;
+    connectStartedAt = Date.now();
     setStatus('connecting');
   } catch (e) {
     console.error('[TMWD-WS] Constructor error:', e);
-    ws = null;
+    resetSocket();
     scheduleProbe();
     return;
   }
-  ws.onopen = async () => {
+  socket.onopen = async () => {
+    if (ws !== socket) return;
+    connectStartedAt = 0;
+    failedAttempts = 0;
+    chrome.alarms.clear('tmwd-ws-probe').catch(() => {});
     console.log('[TMWD-WS] Connected!');
     setStatus('connected');
-    scheduleKeepalive(); // Keep SW alive while connected
-    const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
-    ws.send(JSON.stringify({
+    scheduleKeepalive();
+    const [clientId, tabs] = await Promise.all([
+      getClientId(),
+      chrome.tabs.query({}).then(all => all.filter(t => isScriptable(getTabUrl(t)))),
+    ]);
+    if (!sendOnSocket(socket, {
       type: 'ext_ready',
-      tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))
-    }));
+      clientId,
+      tabs: tabs.map(t => ({ id: t.id, url: getTabUrl(t), title: t.title }))
+    })) return;
     console.log('[TMWD-WS] Sent ext_ready with', tabs.length, 'tabs');
   };
-  ws.onmessage = async (event) => {
+  socket.onmessage = async (event) => {
     try {
       const data = JSON.parse(event.data);
       if (data.id && data.code) {
@@ -352,30 +412,34 @@ function connectWS() {
           // Custom protocol message → route to handleExtMessage
           if (code.tabId === undefined && data.tabId !== undefined) code.tabId = data.tabId;
           const res = await handleExtMessage(code, {});
-          ws.send(JSON.stringify({ type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error }));
+          sendOnSocket(socket, { type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error });
         } else if (typeof code === 'string') {
           // Plain JS code
-          await handleWsExec(data);
+          await handleWsExec(data, socket);
         } else if (typeof code === 'object' && code !== null) {
           // Object without cmd → legacy extension message
           const msg = code.tabId === undefined && data.tabId !== undefined ? { ...code, tabId: data.tabId } : code;
           const res = await handleExtMessage(msg, {});
-          ws.send(JSON.stringify({ type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error }));
+          sendOnSocket(socket, { type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error });
         }
       }
     } catch (e) {
       console.error('[TMWD-WS] message parse error', e);
     }
   };
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (ws !== socket) return;
     console.log('[TMWD-WS] Disconnected');
-    setStatus('connecting');
     ws = null;
+    connectStartedAt = 0;
+    failedAttempts += 1;
+    setStatus(failedAttempts >= DISCONNECTED_AFTER_ATTEMPTS ? 'disconnected' : 'connecting');
     scheduleProbe();
   };
-  ws.onerror = (e) => {
+  socket.onerror = (e) => {
+    if (ws !== socket) return;
     console.error('[TMWD-WS] Error:', e);
-    // onclose will fire after this, which triggers reconnect
+    try { socket.close(); } catch (_) {}
   };
 }
 
@@ -386,15 +450,24 @@ chrome.runtime.onInstalled.addListener(() => connectWS());
 
 // Sync tab list on changes
 async function sendTabsUpdate() {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url) && !/streamlit/i.test(t.title));
-  ws.send(JSON.stringify({
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  const [clientId, tabs] = await Promise.all([
+    getClientId(),
+    chrome.tabs.query({}).then(all => all.filter(t => isScriptable(getTabUrl(t)) && !/streamlit/i.test(t.title))),
+  ]);
+  sendOnSocket(socket, {
     type: 'tabs_update',
-    tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))
-  }));
+    clientId,
+    tabs: tabs.map(t => ({ id: t.id, url: getTabUrl(t), title: t.title }))
+  });
 }
-chrome.tabs.onUpdated.addListener((_, changeInfo) => {
-  if (changeInfo.status === 'complete') sendTabsUpdate();
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url) cspTabs.delete(tabId);
+  if (changeInfo.status === 'complete' || changeInfo.url) sendTabsUpdate();
 });
-chrome.tabs.onRemoved.addListener(() => sendTabsUpdate());
+chrome.tabs.onRemoved.addListener((tabId) => {
+  cspTabs.delete(tabId);
+  sendTabsUpdate();
+});
 chrome.tabs.onCreated.addListener(() => sendTabsUpdate());

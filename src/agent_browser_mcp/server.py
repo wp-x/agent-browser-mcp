@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -48,8 +49,8 @@ def require_driver() -> TMWebDriver:
     return driver
 
 
-def active_sessions() -> list[dict[str, Any]]:
-    return require_driver().get_all_sessions()
+def active_sessions(timeout: float = 30) -> list[dict[str, Any]]:
+    return require_driver().get_all_sessions(timeout=timeout)
 
 
 def ensure_sessions() -> list[dict[str, Any]]:
@@ -72,11 +73,20 @@ def switch_session(session_id: Optional[str] = None, url_pattern: Optional[str] 
     driver = require_driver()
     if session_id is not None:
         sid = str(session_id)
-        found = next((s for s in active_sessions() if str(s.get("id")) == sid), None)
+        sessions = active_sessions()
+        found = next(
+            (
+                s for s in sessions
+                if str(s.get("id")) == sid
+                or (sid.isdigit() and (str(s.get("id", "")).endswith(f":{sid}") or str(s.get("tab_id")) == sid))
+            ),
+            None,
+        )
         if not found:
             raise RuntimeError(f"Session {sid} not found")
-        driver.default_session_id = sid
-        return sid
+        resolved = str(found["id"])
+        driver.default_session_id = resolved
+        return resolved
     if url_pattern:
         sid = driver.set_session(url_pattern)
         if not sid:
@@ -91,14 +101,15 @@ def switch_session(session_id: Optional[str] = None, url_pattern: Optional[str] 
 
 def exec_js(script: str, session_id: Optional[str] = None, timeout: float = 15.0) -> dict[str, Any]:
     driver = require_driver()
-    if session_id is not None:
-        driver.default_session_id = str(session_id)
-    return driver.execute_js(script, timeout=timeout)
+    sid = str(session_id) if session_id is not None else None
+    if sid is not None:
+        driver.default_session_id = sid
+    return driver.execute_js(script, timeout=timeout, session_id=sid)
 
 
-def compact_tabs() -> list[dict[str, Any]]:
+def compact_tabs(timeout: float = 30) -> list[dict[str, Any]]:
     tabs = []
-    for sess in active_sessions():
+    for sess in active_sessions(timeout=timeout):
         item = dict(sess)
         item.pop("connected_at", None)
         item.pop("type", None)
@@ -109,7 +120,8 @@ def compact_tabs() -> list[dict[str, Any]]:
 @mcp.tool(description="Return extension path, bridge ports, and connection status for setup/diagnostics.")
 def get_setup_status() -> dict[str, Any]:
     driver = get_driver()
-    sessions = compact_tabs()
+    sessions = compact_tabs(timeout=2)
+    bridge = driver.get_bridge_info(timeout=2)
     return {
         "extension_name": "TMWD CDP Bridge",
         "extension_path": str(chrome_extension_dir()),
@@ -118,13 +130,14 @@ def get_setup_status() -> dict[str, Any]:
         "tmwebdriver_ws_port": _DRIVER_PORT,
         "tmwebdriver_http_port": _DRIVER_PORT + 1,
         "remote_mode": driver.is_remote,
+        "bridge": bridge,
         "connected_tabs": len(sessions),
         "default_session_id": driver.default_session_id,
         "tabs": sessions,
         "notes": [
             "Load the unpacked extension from extension_path in chrome://extensions with Developer Mode enabled.",
             "Keep a normal http/https page open in Chrome; about:blank is not enough.",
-            "This MCP server hosts TMWebDriver itself unless another compatible bridge is already listening.",
+            "This MCP server hosts TMWebDriver itself unless a protocol-compatible bridge is already listening.",
         ],
     }
 
@@ -147,27 +160,46 @@ def switch_tab(session_id: Optional[str] = None, url_pattern: Optional[str] = No
 @mcp.tool(description="Navigate the current tab to a URL using real-browser JS navigation.")
 def open_url(url: str, session_id: Optional[str] = None, timeout: float = 15.0) -> dict[str, Any]:
     url = validate_navigation_url(url)
-    if session_id is not None:
-        switch_session(session_id=session_id)
     driver = require_driver()
+    sid = str(session_id) if session_id is not None else None
+    if sid is not None:
+        sid = switch_session(session_id=sid)
     driver.jump(url, timeout=timeout)
     return {
         "status": "ok",
-        "active_session_id": driver.default_session_id,
+        "active_session_id": sid or driver.default_session_id,
         "url": url,
     }
 
 
-@mcp.tool(description="Open a new browser tab with the given URL.")
-def open_new_tab(url: str) -> dict[str, Any]:
+@mcp.tool(description="Open a new browser tab with the given URL and optionally switch the active session to it.")
+def open_new_tab(url: str, active: bool = False, switch_to: bool = True) -> dict[str, Any]:
     url = validate_navigation_url(url)
-    result = require_driver().newtab(url)
+    driver = require_driver()
+    if active:
+        result = driver.execute_js(json.dumps({"cmd": "tabs", "method": "create", "url": url, "active": True}))
+    else:
+        result = driver.newtab(url)
     tab = result.get("data") if isinstance(result, dict) else result
+    tabs = compact_tabs()
+    new_session_id: Optional[str] = None
+    if isinstance(tab, dict) and tab.get("id") is not None:
+        tid_str = str(tab["id"])
+        matched = next(
+            (t for t in tabs if str(t.get("tab_id")) == tid_str or str(t.get("id", "")).endswith(f":{tid_str}")),
+            None,
+        )
+        if matched:
+            new_session_id = str(matched["id"])
+            if switch_to:
+                driver.default_session_id = new_session_id
     return {
         "status": "ok",
+        "session_id": new_session_id,
+        "active_session_id": driver.default_session_id,
         "tab": tab,
         "result": result,
-        "tabs": compact_tabs(),
+        "tabs": tabs,
     }
 
 
@@ -181,15 +213,14 @@ def extension_path() -> dict[str, Any]:
 
 @mcp.tool(description="List Chrome extensions visible to the CDP bridge extension itself.")
 def list_extensions(session_id: Optional[str] = None) -> dict[str, Any]:
-    if session_id is not None:
-        switch_session(session_id=session_id)
-    return exec_js(json.dumps({"cmd": "management", "method": "list"}), timeout=20.0)
+    return exec_js(json.dumps({"cmd": "management", "method": "list"}), session_id=session_id, timeout=20.0)
 
 
 @mcp.tool(description="Read the current page as simplified HTML/text, preserving login state from the real browser.")
 def scan_page(
     session_id: Optional[str] = None,
     text_only: bool = False,
+    tabs_only: bool = False,
     cutlist: bool = True,
     maxchars: int = 35000,
     instruction: str = "",
@@ -198,7 +229,15 @@ def scan_page(
     driver = require_driver()
     if session_id is not None:
         switch_session(session_id=session_id)
-    ensure_sessions()
+    tabs = compact_tabs()
+    if not tabs:
+        ensure_sessions()
+    if tabs_only:
+        return {
+            "status": "success",
+            "active_session_id": driver.default_session_id,
+            "tabs": tabs,
+        }
     content = simphtml.get_html(
         driver,
         cutlist=cutlist,
@@ -210,7 +249,7 @@ def scan_page(
     return {
         "status": "success",
         "active_session_id": driver.default_session_id,
-        "tabs": compact_tabs(),
+        "tabs": tabs,
         "content": content,
     }
 
@@ -219,13 +258,34 @@ def scan_page(
 def execute_js(
     script: str,
     session_id: Optional[str] = None,
-    no_monitor: bool = False,
+    no_monitor: bool = True,
+    save_to_file: str = "",
 ) -> dict[str, Any]:
+    if not isinstance(script, str):
+        script = json.dumps(script, ensure_ascii=False) if isinstance(script, (dict, list)) else str(script)
+    if not script or not script.strip():
+        raise ValueError("script must be a non-empty string")
     driver = require_driver()
+    sid: Optional[str] = None
     if session_id is not None:
-        switch_session(session_id=session_id)
-    ensure_sessions()
-    return simphtml.execute_js_rich(script, driver, no_monitor=no_monitor)
+        sid = str(session_id)
+        if not no_monitor:
+            sid = switch_session(session_id=sid)
+    elif driver.default_session_id is None:
+        sessions = ensure_sessions()
+        driver.default_session_id = str(sessions[0]["id"])
+    res = simphtml.execute_js_rich(script, driver, no_monitor=no_monitor, session_id=sid)
+    if save_to_file and "js_return" in res:
+        content = "" if res["js_return"] is None else (
+            res["js_return"] if isinstance(res["js_return"], str) else json.dumps(res["js_return"], ensure_ascii=False)
+        )
+        out_path = Path(save_to_file).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(content, encoding="utf-8")
+        res["saved_to"] = str(out_path)
+        if len(content) > 300:
+            res["js_return"] = content[:170] + f" ... [truncated {len(content)} chars, saved to {out_path}]"
+    return res
 
 
 @mcp.tool(description="Call a single Chrome DevTools Protocol command on the current or specified tab.")
@@ -235,33 +295,27 @@ def cdp_command(
     session_id: Optional[str] = None,
     tab_id: Optional[int] = None,
 ) -> dict[str, Any]:
-    if session_id is not None:
-        switch_session(session_id=session_id)
     params = json.loads(params_json or "{}")
     payload: dict[str, Any] = {"cmd": "cdp", "method": method, "params": params}
     if tab_id is not None:
         payload["tabId"] = tab_id
-    return exec_js(json.dumps(payload), timeout=20.0)
+    return exec_js(json.dumps(payload), session_id=session_id, timeout=20.0)
 
 
 @mcp.tool(description="Run a CDP bridge batch command; pass the full JSON command object as text.")
 def cdp_batch(batch_json: str, session_id: Optional[str] = None) -> dict[str, Any]:
-    if session_id is not None:
-        switch_session(session_id=session_id)
     payload = json.loads(batch_json)
     if payload.get("cmd") != "batch":
         raise RuntimeError("batch_json must be a JSON object with cmd='batch'")
-    return exec_js(json.dumps(payload), timeout=30.0)
+    return exec_js(json.dumps(payload), session_id=session_id, timeout=30.0)
 
 
 @mcp.tool(description="Get cookies for the current page or specified tab via the Chrome extension bridge.")
 def get_cookies(session_id: Optional[str] = None, tab_id: Optional[int] = None) -> dict[str, Any]:
-    if session_id is not None:
-        switch_session(session_id=session_id)
     payload: dict[str, Any] = {"cmd": "cookies"}
     if tab_id is not None:
         payload["tabId"] = tab_id
-    return exec_js(json.dumps(payload), timeout=15.0)
+    return exec_js(json.dumps(payload), session_id=session_id, timeout=15.0)
 
 
 @mcp.tool(description="Capture a screenshot of the current page/tab via CDP and optionally save it to a file path.")
@@ -270,9 +324,8 @@ def capture_page_screenshot(
     tab_id: Optional[int] = None,
     format: str = "png",
     save_path: str = "",
+    include_base64: Optional[bool] = None,
 ) -> dict[str, Any]:
-    if session_id is not None:
-        switch_session(session_id=session_id)
     payload: dict[str, Any] = {
         "cmd": "cdp",
         "method": "Page.captureScreenshot",
@@ -280,18 +333,24 @@ def capture_page_screenshot(
     }
     if tab_id is not None:
         payload["tabId"] = tab_id
-    result = exec_js(json.dumps(payload), timeout=20.0)
+    result = exec_js(json.dumps(payload), session_id=session_id, timeout=20.0)
     data = result.get("data")
     if isinstance(data, dict) and "data" in data:
         b64 = data["data"]
     else:
         b64 = data
-    out: dict[str, Any] = {"format": format, "base64": b64}
+    out: dict[str, Any] = {"format": format}
     if save_path:
         path = Path(save_path).expanduser().resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(base64.b64decode(b64))
+        raw = base64.b64decode(b64)
+        path.write_bytes(raw)
         out["saved_to"] = str(path)
+        out["size"] = len(raw)
+        if include_base64 is True:
+            out["base64"] = b64
+    else:
+        out["base64"] = b64
     return out
 
 
@@ -300,7 +359,7 @@ def capture_desktop_screenshot(save_path: str = "") -> dict[str, Any]:
     import mss
     from PIL import Image
 
-    path = Path(save_path).expanduser().resolve() if save_path else (ROOT / "temp_desktop.png")
+    path = Path(save_path).expanduser().resolve() if save_path else (Path(tempfile.gettempdir()) / "agent_browser_desktop.png")
     path.parent.mkdir(parents=True, exist_ok=True)
     with mss.mss() as sct:
         monitor = sct.monitors[1]
